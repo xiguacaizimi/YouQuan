@@ -62,7 +62,8 @@ class YouQuan_Render
             return $html;
         }
 
-        $counts = YouQuan_Feed::countsByFeed();
+        // 前台统计只包含公开文章；否则隐藏文章仍会计入圈友筛选数字。
+        $counts = YouQuan_Feed::countsByFeed(0);
         $allow = array();
         foreach ($feeds as $feed) {
             $allow[] = (int) $feed['fid'];
@@ -226,7 +227,10 @@ class YouQuan_Render
     private static function chips(array $feeds, array $counts, $current)
     {
         $total = 0;
-        foreach ($counts as $num) $total += (int) $num;
+        // 只统计当前启用的圈友；隐藏文章已由 countsByFeed(0) 排除。
+        foreach ($feeds as $feed) {
+            $total += (int) ($counts[(int) $feed['fid']] ?? 0);
+        }
 
         $html = '<div class="yq-chips">';
         $html .= '<a class="yq-chip' . ($current ? '' : ' is-active') . '" href="' . self::e(self::pageUrl(array())) . '">全部<em>' . $total . '</em></a>';

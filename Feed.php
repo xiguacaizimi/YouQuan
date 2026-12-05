@@ -260,14 +260,21 @@ class YouQuan_Feed
     }
 
     /**
-     * 每个圈子的文章数：array(fid => count)
+     * 每个圈子的文章数：array(fid => count)。
+     *
+     * @param int|string|null $hidden 传 0 只统计公开文章；null 统计全部（后台列表使用）
      * @return array
      */
-    public static function countsByFeed()
+    public static function countsByFeed($hidden = null)
     {
         $db = Typecho_Db::get();
         $table = self::postsTable();
-        $rows = $db->fetchAll("SELECT `fid`, COUNT(`pid`) AS num FROM `{$table}` GROUP BY `fid`");
+        $sql = "SELECT `fid`, COUNT(`pid`) AS num FROM `{$table}`";
+        if ($hidden !== null && $hidden !== '') {
+            $sql .= ' WHERE `hidden` = ' . (int) $hidden;
+        }
+        $sql .= ' GROUP BY `fid`';
+        $rows = $db->fetchAll($sql);
         $map = array();
         if (is_array($rows)) {
             foreach ($rows as $row) {

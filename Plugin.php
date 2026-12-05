@@ -15,12 +15,12 @@ require_once __DIR__ . '/Render.php';
  * @author xiguacaizimi
  * @author_email xiguacaizimi@163.com
  * @link https://www.xiguacaizimi.top
- * @version 1.3.2
+ * @version 1.3.3
  * @since 1.2.0
  */
 class YouQuan_Plugin implements Typecho_Plugin_Interface
 {
-    const VERSION = '1.3.2';
+    const VERSION = '1.3.3';
 
     /** @var int 正在由本插件接管渲染的页面 cid（0 表示未接管） */
     private static $ownPageCid = 0;
@@ -421,12 +421,16 @@ class YouQuan_Plugin implements Typecho_Plugin_Interface
         if (empty($plugins['handles']) || !is_array($plugins['handles'])) return false;
 
         $need = array(
-            'Widget_Archive:beforeRender',
-            'Widget_Abstract_Contents:contentEx',
-            'index.php:begin',
+            'Widget_Archive:beforeRender' => array('YouQuan_Plugin', 'beforeRender'),
+            'Widget_Abstract_Contents:contentEx' => array('YouQuan_Plugin', 'parseContent'),
+            'index.php:begin' => array('YouQuan_Plugin', 'route'),
         );
-        foreach ($need as $key) {
-            if (empty($plugins['handles'][$key])) return false;
+        foreach ($need as $key => $callback) {
+            if (empty($plugins['handles'][$key]) || !is_array($plugins['handles'][$key])) return false;
+
+            // 不能只判断组件非空：FileInsert 等插件也使用 beforeRender/contentEx。
+            // 必须确认其中有圈自己的回调确实还在。
+            if (!in_array($callback, $plugins['handles'][$key], true)) return false;
         }
 
         return true;
@@ -466,11 +470,19 @@ class YouQuan_Plugin implements Typecho_Plugin_Interface
             );
 
             foreach ($ours as $component => $callbacks) {
-                if (!isset($export['handles'][$component]) || !is_array($export['handles'][$component])) {
-                    $export['handles'][$component] = array();
+                $existing = isset($export['handles'][$component]) && is_array($export['handles'][$component])
+                    ? $export['handles'][$component] : array();
+                $callback = $callbacks[0];
+
+                // 先移除有圈的重复回调，再追加一份。绝不能固定写「0」：
+                // 那个位置很可能已经是 FileInsert 或其它插件的回调。
+                $kept = array();
+                foreach ($existing as $key => $item) {
+                    if (is_array($item) && $item === $callback) continue;
+                    $kept[$key] = $item;
                 }
-                $export['handles'][$component]['0'] = $callbacks[0];
-                ksort($export['handles'][$component], SORT_NUMERIC);
+                $kept[] = $callback;
+                $export['handles'][$component] = $kept;
             }
 
             $export['activated']['YouQuan'] = array('handles' => $ours);
@@ -583,6 +595,9 @@ class YouQuan_Plugin implements Typecho_Plugin_Interface
         if (!isset($archive->cid)) return;
         if ((int) $archive->cid !== (int) $page['cid']) return;
 
+        // 有圈是带查询参数的动态页面，禁止 CDN 把不同页码/筛选缓存成同一份 HTML。
+        self::preventCache();
+
         // 标记「这一页由本插件自己输出」。主题的 header.php / 摘要函数往往会在
         // 我们输出正文之前先读一次 $this->content，若不加这个标记就会触发
         // contentEx 再渲染一遍：既白白渲染一次，也会让 CSS 文本被当成摘要塞进
@@ -619,8 +634,12 @@ class YouQuan_Plugin implements Typecho_Plugin_Interface
         // 注意：Typecho 的 contentEx 在 Archive::execute() 阶段就会执行（早于 beforeRender），
         // 所以不能只靠 $ownPageCid 判断，必须直接认「这是不是有圈承载页」。
         if (self::isHostArchive($archive)) {
+            self::preventCache();
             return '';
         }
+
+        // 短代码嵌入在非接管页面时同样带分页/筛选，不能只给接管页发送缓存头。
+        self::preventCache();
 
         // 同一次请求里 contentEx 可能被调用多次（有的插件会在两个 handle 上注册同一个组件，
         // 归一化后其实是同一个组件，回调就会排两次）。渲染两遍会把博友圈输出两次，
@@ -750,6 +769,46 @@ class YouQuan_Plugin implements Typecho_Plugin_Interface
     }
 
     /* ---------------------------------------------------------------------
+     * 动态页面缓存
+     * ------------------------------------------------------------------ */
+
+    /**
+     * 有圈动态响应需要发送的缓存头。
+     *
+     * 有圈通过 yq_page / yq_src 查询参数翻页和筛选。EdgeOne 会把 .html 默认缓存
+     * 两小时，而站点的缓存键可能不带查询参数；若不明确禁止缓存，不同页码会
+     * 共用一份 HTML，出现翻页无效、旧文章串页、筛选结果错乱。
+     *
+     * 这些响应头只在实际输出有圈的请求上发送，不影响其它页面与静态资源。
+     *
+     * @return array
+     */
+    public static function cacheHeaders()
+    {
+        return array(
+            'Cache-Control' => 'private, no-store, no-cache, must-revalidate, max-age=0, s-maxage=0',
+            'Pragma' => 'no-cache',
+            'Expires' => '0',
+            'CDN-Cache-Control' => 'no-store',
+            'Surrogate-Control' => 'no-store',
+        );
+    }
+
+    /**
+     * 禁止浏览器与 CDN 保存当前有圈动态响应。
+     *
+     * @return void
+     */
+    private static function preventCache()
+    {
+        if (headers_sent()) return;
+
+        foreach (self::cacheHeaders() as $name => $value) {
+            header($name . ': ' . $value, true);
+        }
+    }
+
+    /* ---------------------------------------------------------------------
      * 短链接路由
      * ------------------------------------------------------------------ */
 
@@ -764,6 +823,9 @@ class YouQuan_Plugin implements Typecho_Plugin_Interface
         $path = self::relativePath();
         if ($path === null) return;
         if (strcasecmp($path, '/' . $slug) !== 0) return;
+
+        // 302 与页面未创建提示也不能被 CDN 缓存，否则创建页面后仍会跳旧地址或显示旧提示。
+        self::preventCache();
 
         $page = self::resolvePage();
 
